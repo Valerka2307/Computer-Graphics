@@ -1,4 +1,5 @@
 #include "application.hpp"
+#include "scene_assets.hpp"
 
 #include <imgui.h>
 #include <array>
@@ -10,13 +11,14 @@
 #include <iostream>
 #include <iterator>
 #include <numbers>
+#include <span>
 #include <vector>
 
 namespace application {
 
 namespace {
 
-std::filesystem::path resolveShaderPath(const char* executable_path, const std::filesystem::path& relative_path) {
+std::filesystem::path resolveAssetPath(const char* executable_path, const std::filesystem::path& relative_path) {
 	const std::filesystem::path executable = std::filesystem::absolute(std::filesystem::path(executable_path));
 	const std::filesystem::path executable_dir = executable.parent_path();
 	const std::filesystem::path cwd = std::filesystem::current_path();
@@ -43,10 +45,10 @@ struct Vec3 {
 struct Vertex {
 	Vec3 position;
 	Vec3 normal;
+	float uv[2];
 };
 
-VkBuffer vk_vertex_buffer;
-VmaAllocation vk_vertex_buffer_allocation;
+graphics::internal::SceneAssets assets;
 
 VkPipelineLayout vk_pipeline_layout;
 VkPipeline vk_pipeline;
@@ -80,8 +82,16 @@ constexpr uint32_t face_indices[] = {
 
 constexpr auto vertex_count = static_cast<uint32_t>(std::size(face_indices));
 
-std::array<Vertex, vertex_count> makeIcosahedron() {
+struct Mesh {
 	std::array<Vertex, vertex_count> vertices;
+	std::array<uint16_t, vertex_count> indices;
+};
+
+Mesh makeIcosahedron() {
+	constexpr uint32_t columns = 5;
+	constexpr uint32_t rows = 4;
+	static_assert(vertex_count == columns * rows * 3);
+	Mesh mesh;
 	for (uint32_t i = 0; i < vertex_count; i += 3) {
 		const Vec3 a = positions[face_indices[i]];
 		const Vec3 b = positions[face_indices[i + 1]];
@@ -96,12 +106,19 @@ std::array<Vertex, vertex_count> makeIcosahedron() {
 		const float length = std::sqrt(cross.x * cross.x + cross.y * cross.y + cross.z * cross.z);
 		const Vec3 normal = {cross.x / length, cross.y / length, cross.z / length};
 
-		// Adjacent faces share positions, but each face has its own normal.
-		vertices[i] = {a, normal};
-		vertices[i + 1] = {b, normal};
-		vertices[i + 2] = {c, normal};
+		// Each consecutive face uses one padded cell of the 5 by 4 PNG atlas.
+		// Corners are unique because faces have different normals and UVs.
+		const uint32_t face = i / 3;
+		const float column = static_cast<float>(face % columns);
+		const float row = static_cast<float>(face / columns);
+		mesh.vertices[i] = {a, normal, {(column + 0.10f) / columns, (row + 0.72f) / rows}};
+		mesh.vertices[i + 1] = {b, normal, {(column + 0.90f) / columns, (row + 0.72f) / rows}};
+		mesh.vertices[i + 2] = {c, normal, {(column + 0.50f) / columns, (row + 0.16f) / rows}};
+		mesh.indices[i] = static_cast<uint16_t>(i);
+		mesh.indices[i + 1] = static_cast<uint16_t>(i + 1);
+		mesh.indices[i + 2] = static_cast<uint16_t>(i + 2);
 	}
-	return vertices;
+	return mesh;
 }
 
 constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.0f;
@@ -167,8 +184,8 @@ struct Matrix4 {
 };
 
 struct Camera {
-	float position[3] = {1.6f, 1.0f, 4.5f};
-	float rotation[3] = {-11.8f, 19.6f, 0.0f};
+	float position[3] = {0.0f, 0.95f, 6.4f};
+	float rotation[3] = {-8.4f, 10.0f, 0.0f};
 	float field_of_view = 40.0f;
 };
 
@@ -179,9 +196,14 @@ float light_color[3] = {1.0f, 0.96f, 0.88f};
 float light_intensity = 0.95f;
 float ambient_color[3] = {0.65f, 0.74f, 1.0f};
 float ambient_intensity = 0.28f;
-float albedo[3] = {0.18f, 0.43f, 0.71f};
 float specular_color[3] = {0.55f, 0.60f, 0.65f};
 float shininess = 28.0f;
+
+const Matrix4 models[] = {
+	Matrix4::translate(-1.14f, 0.0f, 0.0f) * Matrix4::rotate(20.0f * radians_per_degree, 1),
+	Matrix4::translate(1.20f, 0.05f, -0.35f) * Matrix4::rotate(-34.0f * radians_per_degree, 1)
+		* Matrix4::rotate(18.0f * radians_per_degree, 0),
+};
 
 struct alignas(16) GlobalUniforms {
 	Matrix4 view_projection;
@@ -189,13 +211,17 @@ struct alignas(16) GlobalUniforms {
 	float light_direction_intensity[4];
 	float light_color[4];
 	float ambient_color_intensity[4];
-	float albedo[4];
+};
+
+struct alignas(16) ModelUniforms {
+	Matrix4 transform;
 	float specular_color_shininess[4];
 };
 
 static_assert(offsetof(GlobalUniforms, camera_position) == 64);
-static_assert(offsetof(GlobalUniforms, specular_color_shininess) == 144);
-static_assert(sizeof(GlobalUniforms) == 160);
+static_assert(sizeof(GlobalUniforms) == 128);
+static_assert(offsetof(ModelUniforms, specular_color_shininess) == 64);
+static_assert(sizeof(ModelUniforms) == 80);
 
 GlobalUniforms sceneUniforms(float aspect) {
 	const Matrix4 projection = Matrix4::perspective(camera.field_of_view * radians_per_degree, aspect);
@@ -215,8 +241,6 @@ GlobalUniforms sceneUniforms(float aspect) {
 		                              horizontal * std::cos(azimuth), light_intensity},
 		.light_color = {light_color[0], light_color[1], light_color[2], 0.0f},
 		.ambient_color_intensity = {ambient_color[0], ambient_color[1], ambient_color[2], ambient_intensity},
-		.albedo = {albedo[0], albedo[1], albedo[2], 0.0f},
-		.specular_color_shininess = {specular_color[0], specular_color[1], specular_color[2], shininess},
 	};
 }
 
@@ -224,24 +248,35 @@ VkBuffer vk_uniform_buffer_global;
 VmaAllocation vk_uniform_buffer_global_allocation;
 void* vk_uniform_buffer_global_memory;
 
+VkBuffer vk_uniform_buffer_models;
+VmaAllocation vk_uniform_buffer_models_allocation;
+std::byte* vk_uniform_buffer_models_memory;
+VkDeviceSize model_stride;
 
 VkDescriptorSetLayout vk_descriptor_set_layout;
 VkDescriptorPool vk_descriptor_pool;
 VkDescriptorSet vk_descriptor_set;
 
-VkShaderModule loadShaderModule(const char* path) {
+VkShaderModule loadShaderModule(const std::filesystem::path& path) {
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file.is_open()) {
 		std::cerr << "Failed to open shader file: " << path << '\n';
 		return VK_NULL_HANDLE;
 	}
 
-	const size_t size = static_cast<size_t>(file.tellg());
+	const std::streamoff length = file.tellg();
+	if (length <= 0 || length % sizeof(uint32_t) != 0) {
+		std::cerr << "Invalid SPIR-V file " << path << '\n';
+		return VK_NULL_HANDLE;
+	}
+	const auto size = static_cast<size_t>(length);
 	std::vector<uint32_t> buffer(size / sizeof(uint32_t));
 
 	file.seekg(0);
-	file.read(reinterpret_cast<char*>(buffer.data()), size);
-	file.close();
+	if (!file.read(reinterpret_cast<char*>(buffer.data()), length)) {
+		std::cerr << "Failed to read shader file " << path << '\n';
+		return VK_NULL_HANDLE;
+	}
 
 	const VkShaderModuleCreateInfo info = {
 		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -261,33 +296,14 @@ VkShaderModule loadShaderModule(const char* path) {
 } // namespace
 
 bool initialize(const char* executable_path) {
-	const auto vertex_shader_path = resolveShaderPath(executable_path, "shaders/shader.vert.spv");
-	const auto fragment_shader_path = resolveShaderPath(executable_path, "shaders/shader.frag.spv");
-
-	const auto vertices = makeIcosahedron();
-	constexpr VkDeviceSize vertex_buffer_size = sizeof(Vertex) * vertex_count;
-	const VkBufferCreateInfo vertex_buffer_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = vertex_buffer_size,
-		.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-	};
-
-	const VmaAllocationCreateInfo vertex_buffer_alloc_info = {
-		.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-		.usage = VMA_MEMORY_USAGE_AUTO,
-	};
-
+	const auto vertex_shader_path = resolveAssetPath(executable_path, "shaders/shader.vert.spv");
+	const auto fragment_shader_path = resolveAssetPath(executable_path, "shaders/shader.frag.spv");
+	const auto texture_path = resolveAssetPath(executable_path, "textures/icosahedron-atlas.png");
 	const auto& context = graphics::internal::context;
-	VmaAllocationInfo vertex_allocation_info = {};
-	if (vmaCreateBuffer(context.allocator, &vertex_buffer_info, &vertex_buffer_alloc_info, &vk_vertex_buffer,
-	                    &vk_vertex_buffer_allocation, &vertex_allocation_info) != VK_SUCCESS) {
-		std::cerr << "Failed to create vertex buffer\n";
-		return false;
-	}
-
-	std::memcpy(vertex_allocation_info.pMappedData, vertices.data(), vertex_buffer_size);
-	if (vmaFlushAllocation(context.allocator, vk_vertex_buffer_allocation, 0, vertex_buffer_size) != VK_SUCCESS) {
+	const auto mesh = makeIcosahedron();
+	if (!graphics::internal::uploadSceneAssets(assets, std::as_bytes(std::span{mesh.vertices}),
+	                                           std::as_bytes(std::span{mesh.indices}), texture_path)) {
+		std::cerr << "Failed to upload the scene assets\n";
 		return false;
 	}
 
@@ -311,6 +327,12 @@ bool initialize(const char* executable_path) {
 			.binding = 0,
 			.format = VK_FORMAT_R32G32B32_SFLOAT,
 			.offset = offsetof(Vertex, normal),
+		},
+		{
+			.location = 2,
+			.binding = 0,
+			.format = VK_FORMAT_R32G32_SFLOAT,
+			.offset = offsetof(Vertex, uv),
 		},
 	};
 
@@ -386,12 +408,37 @@ bool initialize(const char* executable_path) {
 	}
 	vk_uniform_buffer_global_memory = uniform_allocation_info.pMappedData;
 
+	VkPhysicalDeviceProperties properties;
+	vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+	model_stride = ((sizeof(ModelUniforms) + alignment - 1) / alignment) * alignment;
+	VkBufferCreateInfo models_buffer = global_uniform_buffer;
+	models_buffer.size = model_stride * std::size(models);
+	VmaAllocationInfo models_mapping = {};
+	if (vmaCreateBuffer(context.allocator, &models_buffer, &global_uniform_buffer_allocation,
+	                    &vk_uniform_buffer_models, &vk_uniform_buffer_models_allocation, &models_mapping) != VK_SUCCESS) {
+		return false;
+	}
+	vk_uniform_buffer_models_memory = static_cast<std::byte*>(models_mapping.pMappedData);
+
 	const VkDescriptorSetLayoutBinding descriptor_set_bindings[] = {
 		{
 			.binding = 0,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 2,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
 		},
 	};
 
@@ -414,11 +461,11 @@ bool initialize(const char* executable_path) {
 	}
 
 	const VkDevice device = graphics::internal::context.device;
-	const VkShaderModule vertex_shader = loadShaderModule(vertex_shader_path.string().c_str());
+	const VkShaderModule vertex_shader = loadShaderModule(vertex_shader_path);
 	if (vertex_shader == VK_NULL_HANDLE) {
 		return false;
 	}
-	const VkShaderModule fragment_shader = loadShaderModule(fragment_shader_path.string().c_str());
+	const VkShaderModule fragment_shader = loadShaderModule(fragment_shader_path);
 	if (fragment_shader == VK_NULL_HANDLE) {
 		vkDestroyShaderModule(device, vertex_shader, nullptr);
 		return false;
@@ -464,10 +511,9 @@ bool initialize(const char* executable_path) {
 	}
 
 	const VkDescriptorPoolSize descriptor_pool_sizes[] = {
-		{
-			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = 1,
-		}
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
 	};
 
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
@@ -492,6 +538,15 @@ bool initialize(const char* executable_path) {
 		.offset = 0,
 		.range = sizeof(GlobalUniforms),
 	};
+	const VkDescriptorBufferInfo model_uniform_buffer_descriptor = {
+		.buffer = vk_uniform_buffer_models,
+		.range = sizeof(ModelUniforms),
+	};
+	const VkDescriptorImageInfo albedo_descriptor = {
+		.sampler = assets.albedo_sampler,
+		.imageView = assets.albedo_view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	};
 	const VkWriteDescriptorSet descriptor_writes[] = {
 		{
 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -500,6 +555,22 @@ bool initialize(const char* executable_path) {
 			.descriptorCount = 1,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.pBufferInfo = &global_uniform_buffer_descriptor,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = vk_descriptor_set,
+			.dstBinding = 1,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.pBufferInfo = &model_uniform_buffer_descriptor,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = vk_descriptor_set,
+			.dstBinding = 2,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &albedo_descriptor,
 		},
 	};
 	vkUpdateDescriptorSets(graphics::internal::context.device, sizeof(descriptor_writes) / sizeof(descriptor_writes[0]), descriptor_writes, 0, nullptr);
@@ -522,14 +593,15 @@ void shutdown() {
 
 	vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, vk_descriptor_set_layout, nullptr);
-	vmaDestroyBuffer(context.allocator, vk_vertex_buffer, vk_vertex_buffer_allocation);
+	graphics::internal::destroySceneAssets(assets);
+	vmaDestroyBuffer(context.allocator, vk_uniform_buffer_models, vk_uniform_buffer_models_allocation);
 	vmaDestroyBuffer(context.allocator, vk_uniform_buffer_global, vk_uniform_buffer_global_allocation);
 }
 
 void update() {
 	ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowSize(ImVec2(365, 0), ImGuiCond_FirstUseEver);
-	if (ImGui::Begin("Lab 2 - Camera and Lighting")) {
+	if (ImGui::Begin("Lab 3 - Texture Mapping")) {
 		ImGui::PushItemWidth(212);
 		ImGui::SeparatorText("Camera");
 		ImGui::DragFloat3("Position XYZ", camera.position, 0.025f, 0.0f, 0.0f, "%.2f");
@@ -550,13 +622,13 @@ void update() {
 		ImGui::SliderFloat("Ambient intensity", &ambient_intensity, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 
 		ImGui::SeparatorText("Material");
-		ImGui::ColorEdit3("Albedo", albedo);
 		ImGui::ColorEdit3("Specular color", specular_color);
 		ImGui::SliderFloat("Shininess", &shininess, 1.0f, 128.0f, "%.0f",
 		                   ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopItemWidth();
 
 		ImGui::Spacing();
+		ImGui::TextDisabled("Albedo atlas: %u mip levels", assets.mip_levels);
 		ImGui::TextDisabled("MSAA: %ux", static_cast<unsigned>(graphics::internal::context.scene_samples));
 	}
 	ImGui::End();
@@ -572,6 +644,14 @@ void render(const graphics::internal::FrameData& fd) {
 	const GlobalUniforms uniforms = sceneUniforms(width / height);
 	std::memcpy(vk_uniform_buffer_global_memory, &uniforms, sizeof(uniforms));
 	vmaFlushAllocation(context.allocator, vk_uniform_buffer_global_allocation, 0, sizeof(uniforms));
+	for (size_t i = 0; i < std::size(models); ++i) {
+		const ModelUniforms model_uniforms = {
+			.transform = models[i],
+			.specular_color_shininess = {specular_color[0], specular_color[1], specular_color[2], shininess},
+		};
+		std::memcpy(vk_uniform_buffer_models_memory + i * model_stride, &model_uniforms, sizeof(model_uniforms));
+	}
+	vmaFlushAllocation(context.allocator, vk_uniform_buffer_models_allocation, 0, model_stride * std::size(models));
 
 	vkResetCommandBuffer(fd.command_buffer, 0);
 	const VkCommandBufferBeginInfo begin_info = {
@@ -597,11 +677,15 @@ void render(const graphics::internal::FrameData& fd) {
 	vkCmdSetViewport(fd.command_buffer, 0, 1, &viewport);
 	vkCmdSetScissor(fd.command_buffer, 0, 1, &scissor);
 
-	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline_layout, 0, 1, &vk_descriptor_set, 0, nullptr);
-
 	const VkDeviceSize vertex_buffer_offset = 0;
-	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vk_vertex_buffer, &vertex_buffer_offset);
-	vkCmdDraw(fd.command_buffer, vertex_count, 1, 0, 0);
+	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &assets.vertex_buffer, &vertex_buffer_offset);
+	vkCmdBindIndexBuffer(fd.command_buffer, assets.index_buffer, 0, VK_INDEX_TYPE_UINT16);
+	for (size_t i = 0; i < std::size(models); ++i) {
+		const auto dynamic_offset = static_cast<uint32_t>(i * model_stride);
+		vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline_layout, 0, 1,
+		                        &vk_descriptor_set, 1, &dynamic_offset);
+		vkCmdDrawIndexed(fd.command_buffer, vertex_count, 1, 0, 0, 0);
+	}
 
 	vkCmdEndRenderPass(fd.command_buffer);
 	vkEndCommandBuffer(fd.command_buffer);
