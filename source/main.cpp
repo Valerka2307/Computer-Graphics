@@ -18,7 +18,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Lab 3 - Texture Mapping";
+constexpr char default_window_title[] = "Lab 4 - Shadow Mapping";
 
 GLFWwindow* glfw_window;
 
@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
 	}
 
 	glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+	glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
 	glfw_window = glfwCreateWindow(default_window_width, default_window_height,
 	                               default_window_title, nullptr, nullptr);
@@ -73,6 +74,9 @@ int main(int argc, char** argv) {
 		status = EXIT_FAILURE;
 		goto err_application_init;
 	}
+
+	glfwShowWindow(glfw_window);
+	glfwPollEvents();
 
 	while (!glfwWindowShouldClose(glfw_window)) {
 		int width = 0, height = 0;
