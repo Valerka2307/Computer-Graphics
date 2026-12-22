@@ -18,7 +18,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Vulkan Starter App";
+constexpr char default_window_title[] = "Lab 2 - Camera and Lighting";
 
 GLFWwindow* glfw_window;
 
@@ -77,30 +77,39 @@ int main(int argc, char** argv) {
 	while (!glfwWindowShouldClose(glfw_window)) {
 		int width = 0, height = 0;
 		glfwGetFramebufferSize(glfw_window, &width, &height);
-		while (width == 0 || height == 0) {
+		while ((width == 0 || height == 0) && !glfwWindowShouldClose(glfw_window)) {
 			glfwWaitEvents();
 			glfwGetFramebufferSize(glfw_window, &width, &height);
 		}
 
-		const double time = glfwGetTime();
+		if (glfwWindowShouldClose(glfw_window)) {
+			break;
+		}
 
 		glfwPollEvents();
 		ImGui_ImplVulkan_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
-		application::update(time);
+		application::update();
 		ImGui::Render();
 
 		graphics::internal::FrameData fd = graphics::internal::prepare();
+		if (fd.command_buffer == VK_NULL_HANDLE) {
+			status = EXIT_FAILURE;
+			break;
+		}
 		application::render(fd);
-		graphics::internal::submitAndPresent();
+		if (!graphics::internal::submitAndPresent()) {
+			status = EXIT_FAILURE;
+			break;
+		}
 	}
 
 err_application_init:
 	application::shutdown();
-	graphics::internal::shutdown();
 err_graphics_init:
+	graphics::internal::shutdown();
 	ImGui_ImplGlfw_Shutdown();
 err_imgui_glfw_init:
 	ImGui::DestroyContext();

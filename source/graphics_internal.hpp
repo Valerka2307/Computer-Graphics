@@ -21,6 +21,7 @@ struct Context {
 
 	VkFormat swapchain_format;
 	VkExtent2D swapchain_extent;
+	VkSampleCountFlagBits scene_samples;
 
 	VkRenderPass render_pass;
 };
@@ -38,6 +39,6 @@ void shutdown();
 void resize(uint32_t width, uint32_t height);
 
 FrameData prepare();
-void submitAndPresent();
+bool submitAndPresent();
 
 } // namespace graphics::internal

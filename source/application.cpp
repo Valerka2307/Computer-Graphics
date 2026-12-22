@@ -1,6 +1,7 @@
 #include "application.hpp"
 
 #include <imgui.h>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -20,7 +21,7 @@ std::filesystem::path resolveShaderPath(const char* executable_path, const std::
 	const std::filesystem::path executable_dir = executable.parent_path();
 	const std::filesystem::path cwd = std::filesystem::current_path();
 
-	for (const auto& base : {cwd, cwd.parent_path(), cwd.parent_path().parent_path(), executable_dir, executable_dir.parent_path(), executable_dir.parent_path().parent_path()}) {
+	for (const auto& base : {executable_dir, executable_dir.parent_path(), executable_dir.parent_path().parent_path(), cwd, cwd.parent_path(), cwd.parent_path().parent_path()}) {
 		const std::filesystem::path candidate = std::filesystem::absolute(base / relative_path);
 		std::error_code ec;
 		if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
@@ -31,24 +32,27 @@ std::filesystem::path resolveShaderPath(const char* executable_path, const std::
 	return std::filesystem::absolute(executable_dir / relative_path);
 }
 
+struct Vec3 {
+	float x, y, z;
+
+	Vec3 operator-(const Vec3& other) const {
+		return {x - other.x, y - other.y, z - other.z};
+	}
+};
+
 struct Vertex {
-	float position[3];
-	float color[3];
+	Vec3 position;
+	Vec3 normal;
 };
 
 VkBuffer vk_vertex_buffer;
 VmaAllocation vk_vertex_buffer_allocation;
-Vertex* vk_vertex_buffer_memory;
-
-VkBuffer vk_index_buffer;
-VmaAllocation vk_index_buffer_allocation;
-uint32_t* vk_index_buffer_memory;
 
 VkPipelineLayout vk_pipeline_layout;
 VkPipeline vk_pipeline;
 
 const VkClearValue clear_values[] = {
-	VkClearValue{.color = {0.0f, 0.0f, 0.0f, 1.0f}},
+	VkClearValue{.color = {0.012f, 0.018f, 0.033f, 1.0f}},
 	VkClearValue{.depthStencil = {1.0f, 0}}
 };
 
@@ -56,21 +60,16 @@ const VkClearValue clear_values[] = {
 constexpr float X = 0.525731f;
 constexpr float Z = 0.850651f;
 
-constexpr Vertex makeVertex(float x, float y, float z) {
-	// Map local coordinates from [-1, 1] to RGB components in [0, 1].
-	return {{x, y, z}, {(x + 1.0f) / 2.0f, (y + 1.0f) / 2.0f, (z + 1.0f) / 2.0f}};
-}
-
-constexpr Vertex vertices[] = {
-	makeVertex(-X, 0,  Z), makeVertex( X, 0,  Z),
-	makeVertex(-X, 0, -Z), makeVertex( X, 0, -Z),
-	makeVertex(0,  Z,  X), makeVertex(0,  Z, -X),
-	makeVertex(0, -Z,  X), makeVertex(0, -Z, -X),
-	makeVertex( Z,  X, 0), makeVertex(-Z,  X, 0),
-	makeVertex( Z, -X, 0), makeVertex(-Z, -X, 0),
+constexpr Vec3 positions[] = {
+	{-X, 0,  Z}, { X, 0,  Z},
+	{-X, 0, -Z}, { X, 0, -Z},
+	{0,  Z,  X}, {0,  Z, -X},
+	{0, -Z,  X}, {0, -Z, -X},
+	{ Z,  X, 0}, {-Z,  X, 0},
+	{ Z, -X, 0}, {-Z, -X, 0},
 };
 
-constexpr uint32_t indices[] = {
+constexpr uint32_t face_indices[] = {
     0,1,4,  0,4,9,  9,4,5,  4,8,5,  4,1,8,
     8,1,10, 8,10,3, 5,8,3,  5,3,2,  2,3,7,
     7,3,10, 7,10,6, 7,6,11, 11,6,0, 0,6,1,
@@ -79,8 +78,33 @@ constexpr uint32_t indices[] = {
 
 
 
-constexpr float field_of_view = std::numbers::pi_v<float> / 4.0f;
-constexpr float camera_distance = 4.5f;
+constexpr auto vertex_count = static_cast<uint32_t>(std::size(face_indices));
+
+std::array<Vertex, vertex_count> makeIcosahedron() {
+	std::array<Vertex, vertex_count> vertices;
+	for (uint32_t i = 0; i < vertex_count; i += 3) {
+		const Vec3 a = positions[face_indices[i]];
+		const Vec3 b = positions[face_indices[i + 1]];
+		const Vec3 c = positions[face_indices[i + 2]];
+		const Vec3 ab = b - a;
+		const Vec3 ac = c - a;
+		const Vec3 cross = {
+			ab.y * ac.z - ab.z * ac.y,
+			ab.z * ac.x - ab.x * ac.z,
+			ab.x * ac.y - ab.y * ac.x,
+		};
+		const float length = std::sqrt(cross.x * cross.x + cross.y * cross.y + cross.z * cross.z);
+		const Vec3 normal = {cross.x / length, cross.y / length, cross.z / length};
+
+		// Adjacent faces share positions, but each face has its own normal.
+		vertices[i] = {a, normal};
+		vertices[i + 1] = {b, normal};
+		vertices[i + 2] = {c, normal};
+	}
+	return vertices;
+}
+
+constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.0f;
 constexpr float near_plane = 0.1f;
 constexpr float far_plane = 100.0f;
 
@@ -88,17 +112,17 @@ struct Matrix4 {
 	// Column-major layout matches GLSL's mat4.
 	float elements[4][4] = {};
 
-	static Matrix4 scale(float x, float y, float z) {
+	static Matrix4 identity() {
 		Matrix4 result;
-		result.elements[0][0] = x;
-		result.elements[1][1] = y;
-		result.elements[2][2] = z;
+		result.elements[0][0] = 1.0f;
+		result.elements[1][1] = 1.0f;
+		result.elements[2][2] = 1.0f;
 		result.elements[3][3] = 1.0f;
 		return result;
 	}
 
 	static Matrix4 translate(float x, float y, float z) {
-		Matrix4 result = scale(1.0f, 1.0f, 1.0f);
+		Matrix4 result = identity();
 		result.elements[3][0] = x;
 		result.elements[3][1] = y;
 		result.elements[3][2] = z;
@@ -106,7 +130,7 @@ struct Matrix4 {
 	}
 
 	static Matrix4 rotate(float angle, int axis) {
-		Matrix4 result = scale(1.0f, 1.0f, 1.0f);
+		Matrix4 result = identity();
 		const int first = (axis + 1) % 3;
 		const int second = (axis + 2) % 3;
 		const float cosine = std::cos(angle);
@@ -118,21 +142,13 @@ struct Matrix4 {
 		return result;
 	}
 
-	static Matrix4 perspective(float aspect) {
+	static Matrix4 perspective(float field_of_view, float aspect) {
 		const float focal_length = 1.0f / std::tan(field_of_view / 2.0f);
 		Matrix4 result;
 		result.elements[0][0] = focal_length / aspect;
 		result.elements[1][1] = -focal_length;
 		result.elements[2][2] = far_plane / (near_plane - far_plane);
 		result.elements[2][3] = -1.0f;
-		result.elements[3][2] = near_plane * result.elements[2][2];
-		return result;
-	}
-
-	static Matrix4 orthographic(float aspect) {
-		const float half_height = camera_distance * std::tan(field_of_view / 2.0f);
-		Matrix4 result = scale(1.0f / (half_height * aspect), -1.0f / half_height,
-		                       1.0f / (near_plane - far_plane));
 		result.elements[3][2] = near_plane * result.elements[2][2];
 		return result;
 	}
@@ -150,50 +166,58 @@ struct Matrix4 {
 	}
 };
 
-struct SceneSettings {
-	int projection = 0;
-	float position[3] = {};
-	float rotation[3] = {};
-	float scale[3] = {1.0f, 1.0f, 1.0f};
-	bool playing = true;
-	float speed = 1.0f;
-	float path_width = 0.7f;
-	float path_height = 0.4f;
-	float tint[3] = {1.0f, 1.0f, 1.0f};
+struct Camera {
+	float position[3] = {1.6f, 1.0f, 4.5f};
+	float rotation[3] = {-11.8f, 19.6f, 0.0f};
+	float field_of_view = 40.0f;
 };
 
-SceneSettings scene;
-double animation_phase = 0.0;
+Camera camera;
+float light_azimuth = -40.0f;
+float light_elevation = 46.0f;
+float light_color[3] = {1.0f, 0.96f, 0.88f};
+float light_intensity = 0.95f;
+float ambient_color[3] = {0.65f, 0.74f, 1.0f};
+float ambient_intensity = 0.28f;
+float albedo[3] = {0.18f, 0.43f, 0.71f};
+float specular_color[3] = {0.55f, 0.60f, 0.65f};
+float shininess = 28.0f;
 
 struct alignas(16) GlobalUniforms {
-	Matrix4 matrix;
-	float tint[4];
+	Matrix4 view_projection;
+	float camera_position[4];
+	float light_direction_intensity[4];
+	float light_color[4];
+	float ambient_color_intensity[4];
+	float albedo[4];
+	float specular_color_shininess[4];
 };
 
-static_assert(offsetof(GlobalUniforms, tint) == 64);
-static_assert(sizeof(GlobalUniforms) == 80);
+static_assert(offsetof(GlobalUniforms, camera_position) == 64);
+static_assert(offsetof(GlobalUniforms, specular_color_shininess) == 144);
+static_assert(sizeof(GlobalUniforms) == 160);
 
 GlobalUniforms sceneUniforms(float aspect) {
-	const Matrix4 projection = scene.projection == 0
-		? Matrix4::perspective(aspect)
-		: Matrix4::orthographic(aspect);
-	const Matrix4 view = Matrix4::translate(0.0f, 0.0f, -camera_distance);
+	const Matrix4 projection = Matrix4::perspective(camera.field_of_view * radians_per_degree, aspect);
+	// The view matrix is the inverse of the camera's translation and yaw/pitch/roll.
+	const Matrix4 view = Matrix4::rotate(-camera.rotation[2] * radians_per_degree, 2)
+		* Matrix4::rotate(-camera.rotation[0] * radians_per_degree, 0)
+		* Matrix4::rotate(-camera.rotation[1] * radians_per_degree, 1)
+		* Matrix4::translate(-camera.position[0], -camera.position[1], -camera.position[2]);
+	const float azimuth = light_azimuth * radians_per_degree;
+	const float elevation = light_elevation * radians_per_degree;
+	const float horizontal = std::cos(elevation);
 
-	const float phase = static_cast<float>(animation_phase);
-	// The two frequencies in X and Y form a figure eight. Z adds depth.
-	const Matrix4 translation = Matrix4::translate(
-		scene.position[0] + scene.path_width * std::sin(phase),
-		scene.position[1] + scene.path_height * std::sin(2.0f * phase),
-		scene.position[2] + 0.5f * scene.path_width * (1.0f - std::cos(phase)));
-
-	constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.0f;
-	const Matrix4 rotation_x = Matrix4::rotate(scene.rotation[0] * radians_per_degree + 0.5f * std::sin(phase), 0);
-	const Matrix4 rotation_y = Matrix4::rotate(scene.rotation[1] * radians_per_degree + phase, 1);
-	const Matrix4 rotation_z = Matrix4::rotate(scene.rotation[2] * radians_per_degree + 0.3f * std::sin(2.0f * phase), 2);
-	const Matrix4 scale = Matrix4::scale(scene.scale[0], scene.scale[1], scene.scale[2]);
-	const Matrix4 model = translation * rotation_z * rotation_y * rotation_x * scale;
-
-	return {projection * view * model, {scene.tint[0], scene.tint[1], scene.tint[2], 1.0f}};
+	return {
+		.view_projection = projection * view,
+		.camera_position = {camera.position[0], camera.position[1], camera.position[2], 0.0f},
+		.light_direction_intensity = {horizontal * std::sin(azimuth), std::sin(elevation),
+		                              horizontal * std::cos(azimuth), light_intensity},
+		.light_color = {light_color[0], light_color[1], light_color[2], 0.0f},
+		.ambient_color_intensity = {ambient_color[0], ambient_color[1], ambient_color[2], ambient_intensity},
+		.albedo = {albedo[0], albedo[1], albedo[2], 0.0f},
+		.specular_color_shininess = {specular_color[0], specular_color[1], specular_color[2], shininess},
+	};
 }
 
 VkBuffer vk_uniform_buffer_global;
@@ -240,9 +264,11 @@ bool initialize(const char* executable_path) {
 	const auto vertex_shader_path = resolveShaderPath(executable_path, "shaders/shader.vert.spv");
 	const auto fragment_shader_path = resolveShaderPath(executable_path, "shaders/shader.frag.spv");
 
+	const auto vertices = makeIcosahedron();
+	constexpr VkDeviceSize vertex_buffer_size = sizeof(Vertex) * vertex_count;
 	const VkBufferCreateInfo vertex_buffer_info = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = sizeof(vertices),
+		.size = vertex_buffer_size,
 		.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	};
@@ -252,45 +278,16 @@ bool initialize(const char* executable_path) {
 		.usage = VMA_MEMORY_USAGE_AUTO,
 	};
 
-	if (vmaCreateBuffer(graphics::internal::context.allocator, &vertex_buffer_info, &vertex_buffer_alloc_info, &vk_vertex_buffer, &vk_vertex_buffer_allocation, nullptr) != VK_SUCCESS) {
+	const auto& context = graphics::internal::context;
+	VmaAllocationInfo vertex_allocation_info = {};
+	if (vmaCreateBuffer(context.allocator, &vertex_buffer_info, &vertex_buffer_alloc_info, &vk_vertex_buffer,
+	                    &vk_vertex_buffer_allocation, &vertex_allocation_info) != VK_SUCCESS) {
 		std::cerr << "Failed to create vertex buffer\n";
 		return false;
 	}
 
-	if (vmaMapMemory(graphics::internal::context.allocator, vk_vertex_buffer_allocation, reinterpret_cast<void**>(&vk_vertex_buffer_memory)) != VK_SUCCESS) {
-		std::cerr << "Failed to map vertex buffer memory\n";
-		return false;
-	}
-
-	std::memcpy(vk_vertex_buffer_memory, vertices, sizeof(vertices));
-	if (vmaFlushAllocation(graphics::internal::context.allocator, vk_vertex_buffer_allocation, 0, sizeof(vertices)) != VK_SUCCESS) {
-		return false;
-	}
-
-	const VkBufferCreateInfo index_buffer_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = sizeof(indices),
-		.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-	};
-
-	const VmaAllocationCreateInfo index_buffer_alloc_info = {
-		.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-		.usage = VMA_MEMORY_USAGE_AUTO,
-	};
-
-	if (vmaCreateBuffer(graphics::internal::context.allocator, &index_buffer_info, &index_buffer_alloc_info, &vk_index_buffer, &vk_index_buffer_allocation, nullptr) != VK_SUCCESS) {
-		std::cerr << "Failed to create index buffer\n";
-		return false;
-	}
-
-	if (vmaMapMemory(graphics::internal::context.allocator, vk_index_buffer_allocation, reinterpret_cast<void**>(&vk_index_buffer_memory)) != VK_SUCCESS) {
-		std::cerr << "Failed to map index buffer memory\n";
-		return false;
-	}
-
-	std::memcpy(vk_index_buffer_memory, indices, sizeof(indices));
-	if (vmaFlushAllocation(graphics::internal::context.allocator, vk_index_buffer_allocation, 0, sizeof(indices)) != VK_SUCCESS) {
+	std::memcpy(vertex_allocation_info.pMappedData, vertices.data(), vertex_buffer_size);
+	if (vmaFlushAllocation(context.allocator, vk_vertex_buffer_allocation, 0, vertex_buffer_size) != VK_SUCCESS) {
 		return false;
 	}
 
@@ -313,7 +310,7 @@ bool initialize(const char* executable_path) {
 			.location = 1,
 			.binding = 0,
 			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(Vertex, color),
+			.offset = offsetof(Vertex, normal),
 		},
 	};
 
@@ -352,7 +349,7 @@ bool initialize(const char* executable_path) {
 
 	const VkPipelineMultisampleStateCreateInfo multisampling = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+		.rasterizationSamples = context.scene_samples,
 	};
 
 	const VkPipelineDepthStencilStateCreateInfo depth_stencil = {
@@ -394,7 +391,7 @@ bool initialize(const char* executable_path) {
 			.binding = 0,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			.descriptorCount = 1,
-			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		},
 	};
 
@@ -469,7 +466,7 @@ bool initialize(const char* executable_path) {
 	const VkDescriptorPoolSize descriptor_pool_sizes[] = {
 		{
 			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = 4,
+			.descriptorCount = 1,
 		}
 	};
 
@@ -523,64 +520,46 @@ void shutdown() {
 		vk_pipeline_layout = VK_NULL_HANDLE;
 	}
 
-	if (vk_vertex_buffer != VK_NULL_HANDLE) {
-		if (vk_vertex_buffer_memory != nullptr) {
-			vmaUnmapMemory(context.allocator, vk_vertex_buffer_allocation);
-			vk_vertex_buffer_memory = nullptr;
-		}
-		vmaDestroyBuffer(context.allocator, vk_vertex_buffer, vk_vertex_buffer_allocation);
-		vk_vertex_buffer = VK_NULL_HANDLE;
-		vk_vertex_buffer_allocation = nullptr;
-	}
-	if (vk_index_buffer != VK_NULL_HANDLE) {
-		if (vk_index_buffer_memory != nullptr) {
-			vmaUnmapMemory(context.allocator, vk_index_buffer_allocation);
-			vk_index_buffer_memory = nullptr;
-		}
-		vmaDestroyBuffer(context.allocator, vk_index_buffer, vk_index_buffer_allocation);
-		vk_index_buffer = VK_NULL_HANDLE;
-		vk_index_buffer_allocation = nullptr;
-	}
-
 	vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, vk_descriptor_set_layout, nullptr);
+	vmaDestroyBuffer(context.allocator, vk_vertex_buffer, vk_vertex_buffer_allocation);
 	vmaDestroyBuffer(context.allocator, vk_uniform_buffer_global, vk_uniform_buffer_global_allocation);
 }
 
-void update(double time) {
-	static double previous_time = time;
-	const double delta_time = time - previous_time;
-	previous_time = time;
-
+void update() {
 	ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSize(ImVec2(320, 0), ImGuiCond_FirstUseEver);
-	if (ImGui::Begin("Lab 1 - Icosahedron")) {
-		const char* projections[] = {"Perspective", "Orthographic"};
-		ImGui::PushItemWidth(200);
-		ImGui::Combo("Projection", &scene.projection, projections, static_cast<int>(std::size(projections)));
-
-		ImGui::SeparatorText("Transform");
-		ImGui::DragFloat3("Position XYZ", scene.position, 0.02f);
-		ImGui::DragFloat3("Rotation XYZ", scene.rotation, 1.0f, 0.0f, 0.0f, "%.0f deg");
-		ImGui::DragFloat3("Scale XYZ", scene.scale, 0.01f, 0.1f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-
-		ImGui::SeparatorText("Animation");
-		if (ImGui::Button(scene.playing ? "Pause" : "Play", ImVec2(76, 0))) {
-			scene.playing = !scene.playing;
+	ImGui::SetNextWindowSize(ImVec2(365, 0), ImGuiCond_FirstUseEver);
+	if (ImGui::Begin("Lab 2 - Camera and Lighting")) {
+		ImGui::PushItemWidth(212);
+		ImGui::SeparatorText("Camera");
+		ImGui::DragFloat3("Position XYZ", camera.position, 0.025f, 0.0f, 0.0f, "%.2f");
+		ImGui::DragFloat3("Pitch / Yaw / Roll", camera.rotation, 0.5f, 0.0f, 0.0f, "%.1f deg");
+		ImGui::SliderFloat("Vertical FOV", &camera.field_of_view, 20.0f, 100.0f, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
+		if (ImGui::Button("Reset camera")) {
+			camera = Camera{};
 		}
-		ImGui::SliderFloat("Speed", &scene.speed, 0.1f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-		ImGui::SliderFloat("Path width", &scene.path_width, 0.0f, 1.5f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-		ImGui::SliderFloat("Path height", &scene.path_height, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 
-		ImGui::SeparatorText("Color");
-		ImGui::ColorEdit3("Tint", scene.tint);
+		ImGui::SeparatorText("Directional light");
+		ImGui::SliderFloat("Azimuth", &light_azimuth, -180.0f, 180.0f, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat("Elevation", &light_elevation, -90.0f, 90.0f, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::ColorEdit3("Light color", light_color);
+		ImGui::SliderFloat("Light intensity", &light_intensity, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+		ImGui::SeparatorText("Ambient light");
+		ImGui::ColorEdit3("Ambient color", ambient_color);
+		ImGui::SliderFloat("Ambient intensity", &ambient_intensity, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+
+		ImGui::SeparatorText("Material");
+		ImGui::ColorEdit3("Albedo", albedo);
+		ImGui::ColorEdit3("Specular color", specular_color);
+		ImGui::SliderFloat("Shininess", &shininess, 1.0f, 128.0f, "%.0f",
+		                   ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
 		ImGui::PopItemWidth();
+
+		ImGui::Spacing();
+		ImGui::TextDisabled("MSAA: %ux", static_cast<unsigned>(graphics::internal::context.scene_samples));
 	}
 	ImGui::End();
-
-	if (scene.playing) {
-		animation_phase = std::fmod(animation_phase + delta_time * scene.speed, 2.0 * std::numbers::pi);
-	}
 }
 
 void render(const graphics::internal::FrameData& fd) {
@@ -622,9 +601,7 @@ void render(const graphics::internal::FrameData& fd) {
 
 	const VkDeviceSize vertex_buffer_offset = 0;
 	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vk_vertex_buffer, &vertex_buffer_offset);
-	vkCmdBindIndexBuffer(fd.command_buffer, vk_index_buffer, 0, VK_INDEX_TYPE_UINT32);
-
-	vkCmdDrawIndexed(fd.command_buffer, static_cast<uint32_t>(std::size(indices)), 1, 0, 0, 0);
+	vkCmdDraw(fd.command_buffer, vertex_count, 1, 0, 0);
 
 	vkCmdEndRenderPass(fd.command_buffer);
 	vkEndCommandBuffer(fd.command_buffer);

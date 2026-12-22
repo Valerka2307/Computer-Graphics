@@ -7,7 +7,7 @@ namespace application {
 bool initialize(const char* executable_path);
 void shutdown();
 
-void update(double time);
+void update();
 void render(const graphics::internal::FrameData& fd);
 
 } // namespace application
